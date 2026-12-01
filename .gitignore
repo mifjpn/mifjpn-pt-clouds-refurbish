@@ -1,0 +1,11 @@
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.bak
+*.orig
+*.tmp
+*.log
+*.zip.txt
+*.ps1
+*.py
+*.sh
