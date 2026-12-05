@@ -10,6 +10,7 @@
 #include "/lib/water.glsl"
 #include "/lib/shadow.glsl"
 #include "/lib/lighting.glsl"
+#include "/lib/pbr.glsl"
 
 varying vec2  vTexCoord;
 varying vec2  vLightMap;
@@ -17,9 +18,11 @@ varying vec4  vColor;
 varying vec3  vNormal;
 varying vec3  vRelPos;
 varying float vMatID;
+varying vec4  vTangent;
 
 #ifdef VSH
 attribute vec4 mc_Entity;
+attribute vec4 at_tangent;
 
 void main() {
     vTexCoord  = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
@@ -27,11 +30,14 @@ void main() {
     vLightMap  = saturate((rawLM - 0.03125) * 1.06667);
     vColor     = gl_Color;
     vNormal    = normalize(gl_NormalMatrix * gl_Normal);
+    vec3 tVec  = gl_NormalMatrix * at_tangent.xyz;
+    float tLen = length(tVec);
+    vTangent   = vec4(tLen > 1e-4 ? (tVec / tLen) : vec3(1.0, 0.0, 0.0), at_tangent.w < 0.0 ? -1.0 : 1.0);
 
 #ifdef HAND
     vMatID = MAT_GLASS;
 #else
-    vMatID = mc_Entity.x > 9999.5 ? (mc_Entity.x - 10000.0) : MAT_GLASS;
+    vMatID = mc_Entity.x > 9999.5 ? (mc_Entity.x - 10000.0) : 0.0;
 #endif
 
     vec4 localVert = gl_Vertex;
@@ -53,6 +59,8 @@ void main() {
 
 #ifdef FSH
 uniform sampler2D texture;
+uniform sampler2D normals;
+uniform sampler2D specular;
 
 /* DRAWBUFFERS:1265 */
 void main() {
@@ -107,25 +115,81 @@ void main() {
         return;
     }
 
-    if (texCol.a < 0.02) discard;
-    vec3  linCol  = toLinear(texCol.rgb);
+#ifdef HAND
+    bool isWorldGlass = false;
+#else
+    bool isWorldGlass = (matCode == MAT_GLASS);
+#endif
+    if (!isWorldGlass && texCol.a < 0.004) discard;
+
+    float smoothness = 0.93;
+    float f0         = 0.04;
+    float emission   = 0.0;
+    float texAO      = 1.0;
+
+#ifdef LABPBR
+    vec4 rawNorm = texture2D(normals, vTexCoord);
+    vec3 tsNorm;
+    if (decodeNormalMap(rawNorm, tsNorm, texAO)) {
+        vec3  orthoT   = vTangent.xyz - viewN * dot(vTangent.xyz, viewN);
+        float orthoLen = length(orthoT);
+        if (orthoLen > 1e-4) {
+            vec3 T = orthoT / orthoLen;
+            vec3 B = cross(viewN, T) * vTangent.w;
+            viewN  = normalize(T * tsNorm.x + B * tsNorm.y + viewN * tsNorm.z);
+        }
+    }
+    vec4 rawSpec = texture2D(specular, vTexCoord);
+    if (dot(rawSpec, vec4(1.0)) > 0.002) {
+        float porosity = 0.5, sss = 0.0;
+        decodeSpecular(rawSpec, smoothness, f0, emission, porosity, sss);
+        if (isWorldGlass) {
+            smoothness = max(smoothness, 0.85);
+            f0         = max(f0, 0.04);
+        }
+    }
+#endif
+
+    vec3  linCol   = toLinear(texCol.rgb) * texAO;
+    float outAlpha = texCol.a;
+    if (isWorldGlass || matCode < 0.5 || matCode == MAT_GLASS) {
+        if (texCol.a < 0.004) {
+            linCol   = vec3(0.90, 0.95, 1.00);
+            outAlpha = 0.06;
+        } else {
+            float maxC      = max(texCol.r, max(texCol.g, texCol.b));
+            float minC      = min(texCol.r, min(texCol.g, texCol.b));
+            float chroma    = maxC - minC;
+            float dark      = 1.0 - maxC;
+            float minGlassA = mix(0.10, 0.30, saturate(max(chroma * 3.0, dark * 1.8)));
+            outAlpha        = max(texCol.a, minGlassA);
+        }
+    }
+
     vec3  viewL   = normalize(shadowLightPosition);
-    float nl      = max(dot(viewN, viewL), 0.0);
+    float rawNL   = dot(viewN, viewL);
+    float nl      = isWorldGlass ? max(abs(rawNL), 0.30) : max(rawNL, 0.0);
     vec3  visShad = vec3(0.0);
     float wPath   = 0.0;
 
     if (nl > 0.0) {
+        vec3 shadN = mat3(gbufferModelViewInverse) * ((isWorldGlass && rawNL < 0.0) ? -viewN : viewN);
 #ifdef SHADOWS
-        visShad = getShadow(vRelPos, mat3(gbufferModelViewInverse) * viewN, ign(gl_FragCoord.xy, 0.0), vLightMap.y, wPath);
+        visShad = getShadow(vRelPos, shadN, ign(gl_FragCoord.xy, 0.0), vLightMap.y, wPath);
 #else
         visShad = vec3(unshadowedLight(vLightMap.y));
 #endif
     }
 
     vec3 irrad = getLightColor() * visShad * nl + getSkyAmbient() * skyOcclusion(vLightMap.y) + blockLight(vLightMap.x) + vec3(0.004 + nightVision * 0.25);
+#ifdef EMISSION_STRENGTH
+    vec3 emit  = linCol * (emission * EMISSION_STRENGTH);
+#else
+    vec3 emit  = linCol * emission;
+#endif
     gl_FragData[0] = vec4(encodeNormal(viewN), vLightMap);
-    gl_FragData[1] = vec4(0.93, 0.04, 0.0, 1.0);
+    gl_FragData[1] = vec4(smoothness, f0, 0.0, 1.0);
     gl_FragData[2] = vec4(1.0, MAT_GLASS / 255.0, 0.0, 1.0);
-    gl_FragData[3] = vec4(finiteColor(linCol * irrad), texCol.a);
+    gl_FragData[3] = vec4(finiteColor(linCol * irrad + emit), outAlpha);
 }
 #endif
